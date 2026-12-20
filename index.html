@@ -166,13 +166,14 @@ function renderBike(hdr, app, fab, b){
     <div class="card">
       <div class="muted">${esc(b.type||'')}${b.brand?' · '+esc(b.brand):''}</div>
       <div class="big" style="margin:6px 0 10px">${fmtKm(b.km)}</div>
-      ${stravaOn() && b.stravaGear ? `<div class="muted" style="font-size:13px;margin:-6px 0 10px"><span style="color:#fc4c02">●</span> Km sumados desde Strava${db.strava.lastSync?' · '+new Date(db.strava.lastSync).toLocaleDateString('es-ES'):''}</div>` : ''}
+      ${icuOn() ? `<div class="muted" style="font-size:13px;margin:-6px 0 10px"><span style="color:#e0315b">●</span> Km sumados desde Intervals.icu${db.icu.lastSync?' · '+new Date(db.icu.lastSync).toLocaleDateString('es-ES'):''}</div>` : stravaOn() && b.stravaGear ? `<div class="muted" style="font-size:13px;margin:-6px 0 10px"><span style="color:#fc4c02">●</span> Km sumados desde Strava${db.strava.lastSync?' · '+new Date(db.strava.lastSync).toLocaleDateString('es-ES'):''}</div>` : ''}
       ${b.notes?`<div class="muted" style="white-space:pre-wrap;margin-bottom:10px">${esc(b.notes)}</div>`:''}
       <div class="actions">
         <button class="btn" onclick="formKm('${b.id}')">+ Km</button>
         <button class="btn sec" onclick="formLog('${b.id}')">+ Mantenimiento</button>
       </div>
     </div>
+    ${renderSalidas(b)}
     <div class="section">Desgaste / próximos mantenimientos</div>
     <div class="card">
       ${tasks.length ? tasks.map(({t,s}) => `
@@ -206,12 +207,13 @@ function renderSettings(hdr, app, fab){
         <button class="btn sec" onclick="document.getElementById('imp').click()">Importar JSON</button>
         <input type="file" id="imp" accept="application/json" class="hidden" onchange="importData(this.files[0])">
       </div></div>
+    ${renderIcuCard()}
     ${renderStravaCard()}
     <div class="card"><h2>Datos</h2>
       <p class="muted">${db.bikes.length} bicis · ${db.logs.length} mantenimientos</p>
       <button class="btn danger sm" onclick="if(confirm('¿Borrar TODOS los datos? No se puede deshacer.')){db={bikes:[],logs:[],rider:{km:0,up:0}};save();toast('Datos borrados');go('home')}">Borrar todo</button>
     </div>
-    <div class="card muted" style="font-size:13px">Mis Bicis · app personal · v1.2</div>`;
+    <div class="card muted" style="font-size:13px">Mis Bicis · app personal · v1.3</div>`;
   fab.classList.add('hidden');
 }
 
@@ -222,6 +224,7 @@ const STRAVA_RIDES = new Set(['Ride','MountainBikeRide','GravelRide','EBikeRide'
 const stravaOn = () => !!(db.strava && db.strava.refresh);
 function renderStravaCard(){
   const s = db.strava || {};
+  if (db.icu) return `<div class="card"><h2>Strava</h2><p class="muted">En pausa: los km llegan de Intervals.icu. Así ninguna salida se suma dos veces.</p></div>`;
   if (!stravaOn()){
     return `<div class="card"><h2>Strava</h2>
       <p class="muted">Suma automáticamente los km de tus salidas de Strava a cada bici. Solo hay que hacerlo una vez:</p>
@@ -323,7 +326,7 @@ function stravaDisconnect(){
 }
 let stravaBusy = false;
 async function stravaSync(silent){
-  if (!stravaOn() || stravaBusy) return; if (!navigator.onLine){ if(!silent) toast('Sin conexión'); return; }
+  if (db.icu || !stravaOn() || stravaBusy) return; if (!navigator.onLine){ if(!silent) toast('Sin conexión'); return; }
   stravaBusy = true; if (!silent) toast('Sincronizando…');
   try {
     // ids como texto (id_str): Strava pasa a ids de 64 bits que JavaScript no guarda exactos (aviso jun-2027)
@@ -356,8 +359,111 @@ async function stravaSync(silent){
   } catch(e){ if (!silent) alert(e.message); }
   stravaBusy = false;
 }
+
+/* ================= INTERVALS.ICU ================= */
+// Alternativa gratis a Strava: el Karoo manda allí las salidas. La clave se guarda solo en este
+// dispositivo. Mientras está activo, Strava queda en pausa: así ninguna salida se suma dos veces.
+const ICU_E = new Set(['EBikeRide','EMountainBikeRide']);
+const icuOn = () => !!(db.icu && db.icu.key);
+const icuEbike = () => db.bikes.find(b => b.type === 'eBike');
+const icuDia = ts => new Date(ts * 1000).toISOString().slice(0,10);
+const red1 = n => Math.round(n * 10) / 10;
+async function icuGet(path, key){
+  const r = await fetch('https://intervals.icu/api/v1' + path, { headers: { Authorization: 'Basic ' + btoa('API_KEY:' + (key || db.icu.key)) } });
+  if (r.status === 401 || r.status === 403) throw new Error('Intervals.icu no acepta la clave. Cópiala otra vez de intervals.icu → Settings → Developer Settings.');
+  if (r.status === 429) throw new Error('Intervals.icu: demasiadas peticiones, prueba en 15 minutos.');
+  if (!r.ok) throw new Error('Error de Intervals.icu (' + r.status + ')');
+  return r.json();
+}
+const icuLista = (desde, key) => icuGet(`/athlete/0/activities?oldest=${icuDia(desde)}&newest=${icuDia(Date.now()/1000 + 86400)}`
+  + '&fields=id,name,type,source,start_date,start_date_local,distance,total_elevation_gain', key);
+function renderIcuCard(){
+  if (!icuOn()) return `<div class="card"><h2>Intervals.icu (gratis)</h2>
+    <p class="muted">Suma los km sin pagar Strava: el Karoo manda las salidas a Intervals.icu y la app las lee de allí. Sigue desde la última salida que ya sumaste.</p>
+    <ol class="muted" style="padding-left:20px;margin:0 0 6px;font-size:14px">
+      <li>Entra en <a href="https://intervals.icu/settings" target="_blank" style="color:var(--acc)">intervals.icu/settings</a> y baja hasta <b>Developer Settings</b>.</li>
+      <li>Crea la <b>API key</b> y cópiala aquí.</li></ol>
+    <label>API key</label><input id="i-key" type="password" autocomplete="off">
+    <div class="actions" style="margin-top:12px"><button class="btn" onclick="icuConnect()">Conectar con Intervals.icu</button>${db.icu ? '<button class="btn danger" onclick="icuDisconnect()">Volver a Strava</button>' : ''}</div></div>`;
+  const s = db.icu;
+  return `<div class="card"><h2>Intervals.icu</h2>
+    <p class="muted">Conectado · última sincronización: ${s.lastSync ? new Date(s.lastSync).toLocaleString('es-ES',{dateStyle:'short',timeStyle:'short'}) : 'nunca'}</p>
+    <label>Bici de las salidas nuevas</label>
+    <select onchange="db.icu.bici=this.value;save()">${db.bikes.map(b => `<option value="${b.id}" ${s.bici===b.id?'selected':''}>${esc(b.name)}</option>`).join('')}</select>
+    <p class="muted" style="font-size:13px">Si has salido con otra, cámbiala en la ficha de la bici, en «Últimas salidas».</p>
+    <div class="actions" style="margin-top:12px"><button class="btn" onclick="icuSync()">Sincronizar ahora</button>
+      <button class="btn danger" onclick="icuDisconnect()">Desconectar</button></div></div>`;
+}
+async function icuConnect(){
+  const key = val('i-key'); if (!key) return alert('Pega la API key de Intervals.icu');
+  if (!db.bikes.length) return alert('Añade primero una bici en la app.');
+  try { await icuLista(Date.now()/1000 - 7*86400, key); } catch(e){ return alert(e.message); }
+  if (db.icu){ db.icu.key = key; save(); render(); return icuSync(); } // copia restaurada: se sigue donde estaba
+  // última puesta al día con Strava; si ya no responde, lo que falte llegará por Intervals.icu
+  for (let i = 0; stravaBusy && i < 60; i++) await new Promise(r => setTimeout(r, 500));
+  await stravaSync(true);
+  const hoy = new Date(); hoy.setHours(0,0,0,0);
+  const corte = stravaOn() && db.strava.after ? db.strava.after : Math.floor(hoy.getTime()/1000);
+  db.icu = { key, corte, last: corte, seen: [], rides: [], bici: (icuEbike() || db.bikes[0]).id };
+  save(); render(); await icuSync();
+}
+function icuDisconnect(){
+  if (!confirm('¿Desconectar Intervals.icu? Los km ya sumados se mantienen' + (stravaOn() ? ' y Strava seguirá desde la última salida.' : '.'))) return;
+  if (db.strava) db.strava.after = Math.max(db.strava.after || 0, (db.icu.last || 0) + 60);
+  delete db.icu; save(); render();
+}
+let icuBusy = false;
+async function icuSync(silent){
+  if (!icuOn() || icuBusy) return; if (!navigator.onLine){ if(!silent) toast('Sin conexión'); return; }
+  icuBusy = true; if (!silent) toast('Sincronizando…');
+  try {
+    const s = db.icu, acts = await icuLista(Math.max(s.corte, s.last - 14*86400) - 86400);
+    const added = {}; let deStrava = 0;
+    for (const a of acts.reverse()){ // de la más antigua a la más nueva
+      if (a.source === 'STRAVA' || !a.type){ deStrava++; continue; } // Strava no deja leerlas por aquí
+      const id = String(a.id), ts = Math.floor(Date.parse(a.start_date || a.start_date_local)/1000), km = (a.distance || 0)/1000;
+      if (s.seen.includes(id) || !STRAVA_RIDES.has(a.type) || !km || !(ts > s.corte + 120)) continue;
+      s.seen.push(id);
+      if (s.rides.some(r => Math.abs(r.ts - ts) < 120)) continue; // la misma salida subida dos veces
+      const up = a.total_elevation_gain || 0, b = (ICU_E.has(a.type) && icuEbike()) || bike(s.bici) || db.bikes[0];
+      db.rider.km = red1(db.rider.km + km); db.rider.up = Math.round(db.rider.up + up);
+      if (b){ b.km = red1(b.km + km); added[b.name] = (added[b.name] || 0) + km; }
+      s.rides.unshift({ id, ts, name: a.name || 'Salida', km: red1(km), up: Math.round(up), bikeId: b ? b.id : '' });
+      s.last = Math.max(s.last, ts);
+    }
+    s.seen = s.seen.slice(-500); s.rides = s.rides.sort((x,y) => y.ts - x.ts).slice(0,60); s.lastSync = new Date().toISOString();
+    save(); render();
+    if (Object.keys(added).length) toast('Intervals.icu: ' + Object.entries(added).map(([k,v]) => k + ' +' + fmtKm(v)).join(' · '));
+    else if (!silent) deStrava ? alert('Hay salidas que llegaron a Intervals.icu desde Strava y no se pueden leer. Conecta allí el Karoo (Hammerhead) y quita Strava.') : toast('Sin salidas nuevas');
+  } catch(e){ if (!silent) alert(e.message); }
+  icuBusy = false;
+}
+function renderSalidas(b){
+  const r = db.icu ? db.icu.rides.filter(x => x.bikeId === b.id).slice(0,8) : [];
+  if (!r.length) return '';
+  const otras = db.bikes.filter(o => o.id !== b.id);
+  return `<div class="section">Últimas salidas</div><div class="card">${r.map(x => `
+    <div class="item"><div class="date">${fmtDate(icuDia(x.ts))}</div>
+      <div class="grow"><div class="t">${esc(x.name)}</div><div class="n">${fmtKm(x.km)} · ↗ ${fmtM(x.up)}</div></div>
+      ${otras.length ? `<button class="btn sec sm" onclick="cambiarBici('${esc(x.id)}')">${otras.length === 1 ? 'Era la ' + esc(otras[0].name) : 'Cambiar bici'}</button>` : ''}
+    </div>`).join('')}</div>`;
+}
+function cambiarBici(rid){
+  const x = db.icu.rides.find(r => r.id === rid), otras = db.bikes.filter(o => o.id !== x.bikeId);
+  if (otras.length === 1) return moverSalida(rid, otras[0].id);
+  openSheet(`<h3>¿Con qué bici fue?</h3><p class="muted">${esc(x.name)} · ${fmtKm(x.km)}</p>
+    ${otras.map(o => `<button class="btn sec" style="width:100%;margin-bottom:8px" onclick="closeSheet();moverSalida('${esc(rid)}','${o.id}')">${esc(o.name)}</button>`).join('')}`);
+}
+function moverSalida(rid, bid){
+  const x = db.icu.rides.find(r => r.id === rid), de = bike(x.bikeId), a = bike(bid);
+  if (de) de.km = Math.max(0, red1(de.km - x.km));
+  a.km = red1(a.km + x.km); x.bikeId = bid;
+  save(); render(); toast(`${fmtKm(x.km)} pasados a ${a.name}`);
+}
+
 function exportData(){
-  const blob = new Blob([JSON.stringify(db,null,2)],{type:'application/json'});
+  // la clave de Intervals.icu no va en la copia
+  const blob = new Blob([JSON.stringify(db, (k,v) => k === 'icu' && v ? { ...v, key: '' } : v, 2)],{type:'application/json'});
   const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
   a.download = `misbicis-${today()}.json`; a.click(); URL.revokeObjectURL(a.href);
 }
@@ -365,7 +471,7 @@ function importData(file){
   if(!file) return;
   const r = new FileReader();
   r.onload = () => { try { const d = JSON.parse(r.result); if(!d.bikes||!d.logs) throw 0; d.rider = d.rider || { km:0, up:0 };
-    if(confirm(`Importar ${d.bikes.length} bicis y ${d.logs.length} mantenimientos. Sustituirá los datos actuales.`)){ db = d; save(); toast('Importado'); go('home'); }
+    if(confirm(`Importar ${d.bikes.length} bicis y ${d.logs.length} mantenimientos. Sustituirá los datos actuales.`)){ if (d.icu && !d.icu.key && icuOn()) d.icu.key = db.icu.key; db = d; save(); toast('Importado'); go('home'); }
   } catch(e){ alert('Archivo no válido'); } };
   r.readAsText(file);
 }
@@ -528,7 +634,7 @@ function delLog(lid){ if(!confirm('¿Eliminar este registro?')) return; db.logs 
 
 /* ================= ARRANQUE ================= */
 render();
-stravaCallback().then(fromLogin => { if (!fromLogin && stravaOn() && db.strava.autoSync) stravaSync(true); });
+stravaCallback().then(fromLogin => { if (icuOn()) icuSync(true); else if (!fromLogin && stravaOn() && db.strava.autoSync) stravaSync(true); });
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(()=>{});
 </script>
 </body>
